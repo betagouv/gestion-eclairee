@@ -71,3 +71,11 @@ scalingo --app gestion-eclairee-prod logs
 
 paquets → vérifs → `origin main` → `scalingo main`, pour ne déployer que ce
 qui est déjà sur GitHub.
+
+## Mises à jour PostgreSQL
+
+Les mises à jour de la base PostgreSQL (montées de version planifiées par
+Scalingo) se gèrent depuis le dashboard Scalingo de l'app, dans la section de
+l'add-on PostgreSQL — pas depuis le dépôt ni en ligne de commande. Prévenir
+l'équipe avant de lancer une mise à jour majeure (fenêtre de maintenance,
+vérifications post-upgrade).
