@@ -20,6 +20,7 @@ dependencies = [
     "openpyxl>=3.1.5",
     "openai>=2.0.0",
     "pandas>=3.0.3",
+    "playwright>=1.64.1,<1.65",
     "psycopg[binary]>=3.3.4",
     "pydantic>=2.13.4",
     "pymupdf>=1.27.2.3",
