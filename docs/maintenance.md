@@ -2,10 +2,34 @@
 
 ## 1. Mettre à jour les paquets
 
+Carence de 7 jours : aucune release publiée il y a moins de 7 jours n'est
+installée. `--exclude-newer` bloque les uploads postérieurs à la date donnée
+(UTC), calculée au moment du run.
+
 ```sh
-uv lock --upgrade        # met à jour uv.lock (workspace entier)
-uv sync --all-packages   # resynchronise l'environnement local
+CUTOFF=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+uv lock --upgrade --exclude-newer "$CUTOFF"   # met à jour uv.lock (workspace entier)
+uv sync --all-packages                         # resynchronise l'environnement local
 ```
+
+### Security fixes
+
+La carence ne s'applique jamais aux security fixes : si `uv audit` (base
+OSV/GHSA) remonte une vulnérabilité avec une version fixed disponible, le fix
+est appliqué dans tous les cas, quel que soit son âge.
+
+```sh
+uv audit --output-format json
+# pour chaque finding ayant des fixed_versions non vides :
+uv lock --upgrade-package <paquet>   # lève la carence pour ce paquet seul
+uv sync --all-packages
+uv audit                              # le finding doit avoir disparu
+```
+
+Ne monter que le paquet concerné (`--upgrade-package`), jamais de
+`uv lock --upgrade` sans `--exclude-newer` ; le paquet + l'ID de la CVE sont
+cités dans le commit. Si aucune version fixed n'existe, la vulnérabilité reste
+ouverte : la documenter dans le commit.
 
 Vérifications avant de pousser :
 
