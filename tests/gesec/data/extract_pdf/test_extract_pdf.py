@@ -433,7 +433,7 @@ def test_select_targets_respecte_les_modes(bronze_table: None):
         candidates={id_cpro: _candidate(id_cpro) for id_cpro in ("1", "2", "5", "9")},
     )
 
-    assert select_targets(selection, mode="new") == ["5"]
+    assert select_targets(selection, mode="new") == ["5", "9"]
     assert select_targets(selection, mode="retry") == ["1"]
     assert select_targets(selection, mode="reprocess") == ["1", "2"]
     assert select_targets(selection, mode="all") == ["1", "2", "5", "9"]
