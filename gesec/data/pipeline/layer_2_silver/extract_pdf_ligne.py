@@ -16,7 +16,7 @@ from gesec.data.pipeline.layer_2_silver.schemas import SilverExtractPdfLigne
 
 DEFAULT_TABLE_NAME = "silver_" + __name__.split(".")[-1]
 
-LINE_TOLERANCE = Decimal("0.02")
+LINE_TOLERANCE = Decimal("0.05")
 
 
 def derive_amounts(ligne: ExtractedLigne) -> tuple[Optional[Decimal], Optional[Decimal], Optional[Decimal]]:
@@ -50,7 +50,7 @@ def transform_to_silver(
         seen_line_ids.add(ligne.line_id)
 
         ht, ttc, tva = derive_amounts(ligne)
-        if ht is not None and ttc is not None and tva is not None and abs(ht + tva - ttc) > LINE_TOLERANCE:
+        if ht is not None and ttc is not None and tva is not None and abs(ht + tva - ttc) > abs(ttc) * LINE_TOLERANCE:
             return [], f"HT + TVA != TTC ligne {ligne.line_id!r}: {ht} + {tva} != {ttc}"
 
         lignes.append(

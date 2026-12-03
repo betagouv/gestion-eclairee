@@ -23,8 +23,8 @@ from sqlalchemy import Engine, inspect, text
 
 Tableau = list[list[Any]]
 
-LINE_TOLERANCE = Decimal("0.02")
-TOTAL_TOLERANCE = Decimal("0.005")
+LINE_TOLERANCE = Decimal("0.05")
+TOTAL_TOLERANCE = Decimal("0.05")
 
 
 @dataclass(frozen=True)
@@ -550,7 +550,7 @@ def _motif_rejet(lignes: list[dict[str, Any]], totals: TotauxFacture) -> str:
         if amounts is None:
             return "Montants incomplets"
         ht, ttc, tva = amounts
-        if abs(ht + tva - ttc) > LINE_TOLERANCE:
+        if abs(ht + tva - ttc) > abs(ttc) * LINE_TOLERANCE:
             return "HT + TVA != TTC ligne"
         sum_ht += ht
         sum_ttc += ttc

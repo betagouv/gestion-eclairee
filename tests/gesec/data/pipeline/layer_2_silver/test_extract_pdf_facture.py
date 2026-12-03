@@ -155,12 +155,21 @@ def test_transform_to_silver_rejette_un_line_id_duplique() -> None:
 
 
 def test_transform_to_silver_rejette_ht_plus_tva_different_de_ttc() -> None:
-    facture = ExtractedFacture(lignes=[_ligne(line_amount_incl_tax=Decimal("121"))])
+    facture = ExtractedFacture(lignes=[_ligne(line_amount_incl_tax=Decimal("130"))])
 
     lignes, error = transform_to_silver(facture, id_cpro="1", pdf_filename="facture.pdf")
 
     assert lignes == []
     assert error is not None
+
+
+def test_transform_to_silver_accepte_un_ecart_inferieur_a_5_pourcent() -> None:
+    facture = ExtractedFacture(lignes=[_ligne(line_amount_incl_tax=Decimal("121"))])
+
+    lignes, error = transform_to_silver(facture, id_cpro="1", pdf_filename="facture.pdf")
+
+    assert error is None
+    assert len(lignes) == 1
 
 
 def test_transform_to_silver_report_les_montants_incomplets() -> None:

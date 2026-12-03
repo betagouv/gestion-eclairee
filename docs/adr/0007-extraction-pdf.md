@@ -46,13 +46,13 @@ lignes déjà présentes (`reprocess`).
 
 Le bronze est transformé en deux tables silver : facture et ligne. Le silver ne
 dépend pas de `gesec_facture` : il décode le JSON du LLM et reconstruit
-localement HT/TTC/TVA quand deux de ces montants sont fournis. La devise est
-conservée telle que renvoyée par le LLM, sans validation croisée avec
-l'en-tête.
+localement HT/TTC/TVA quand deux de ces montants sont fournis, en validant
+`HT + TVA = TTC` à 5 % du TTC par ligne. La devise est conservée telle que
+renvoyée par le LLM, sans validation croisée avec l'en-tête.
 
 C'est le gold, qui a accès à `gesec_facture`, qui complète les montants manquants
 via les taux de l'en-tête puis valide la facture avant insertion : cohérence
-`HT + TVA = TTC` à 0,02 € par ligne, totaux à 0,5 % de l'en-tête. Une
+`HT + TVA = TTC` à 5 % du TTC par ligne, totaux à 5 % de l'en-tête. Une
 incohérence rejette toute la facture.
 
 La construction des lignes gold se fait dans `gold.facture_ligne` :

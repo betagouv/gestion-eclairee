@@ -23,8 +23,8 @@ logger = logging.getLogger(__name__)
 
 FACTURE_TABLE_NAME = "gesec_facture"
 
-LINE_TOLERANCE = Decimal("0.02")
-TOTAL_TOLERANCE = Decimal("0.005")
+LINE_TOLERANCE = Decimal("0.05")
+TOTAL_TOLERANCE = Decimal("0.05")
 
 
 @dataclass(frozen=True)
@@ -92,7 +92,7 @@ def _translate_invoice(
             logger.warning("Montants incomplets pour %s ligne %s, facture rejetée", id_cpro, ligne.line_id)
             return []
         ht, ttc, tva = amounts
-        if abs(ht + tva - ttc) > LINE_TOLERANCE:
+        if abs(ht + tva - ttc) > abs(ttc) * LINE_TOLERANCE:
             logger.warning("HT + TVA != TTC pour %s ligne %s, facture rejetée", id_cpro, ligne.line_id)
             return []
         translated.append(

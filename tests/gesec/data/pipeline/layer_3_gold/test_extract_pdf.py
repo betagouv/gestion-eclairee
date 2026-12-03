@@ -94,6 +94,15 @@ def test_transform_to_gold_rejects_incoherent_totals(tables: None) -> None:
     assert list(transform_to_gold(covered_ids=set())) == []
 
 
+def test_transform_to_gold_accepte_un_ecart_ligne_inferieur_a_5_pourcent(tables: None) -> None:
+    _write_silver([_silver_line("1", line_amount_incl_tax=Decimal("121"))])
+
+    lines = list(transform_to_gold(covered_ids=set()))
+
+    assert len(lines) == 1
+    assert lines[0].line_amount_incl_tax == Decimal("121")
+
+
 def test_transform_to_gold_regroupe_par_facture_contigue(tables: None) -> None:
     def demi(id_cpro: str, line_id: str) -> SilverExtractPdfLigne:
         return _silver_line(
