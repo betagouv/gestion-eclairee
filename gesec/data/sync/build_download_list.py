@@ -64,7 +64,7 @@ with timer("Do agg"):
     agg_data: dict[str, dict[str, Any]] = {}
 
     # Parcourir chaque ligne de df2
-    for _, row in df_chorus.iterrows():
+    for row in df_chorus.to_dict("records"):
         ej = row["EJ"]
         sedp = row["SEDP"]
         facture = row["FACTURE"]

@@ -179,12 +179,13 @@ def check_coherence_oda(df_oda: pd.DataFrame, df_cpro: pd.DataFrame):
 
     # Calculer les services par EJ
     ej_to_services = {}
-    for _, row in tqdm(df_cpro.iterrows(), total=df_cpro.shape[0]):
-        ej = row[key_ej_cpro]
-        service = row["destinataire_code_service"]
+    for row in tqdm(df_cpro.itertuples(), total=df_cpro.shape[0]):
+        ej = getattr(row, key_ej_cpro)
+        service = row.destinataire_code_service
         ej_to_services.setdefault(ej, set()).add(service)
 
-    for idx, row in tqdm(df_oda_clean.iterrows(), total=df_oda_clean.shape[0]):
+    oda_records = df_oda_clean.to_dict("records")
+    for idx, row in tqdm(zip(df_oda_clean.index, oda_records), total=df_oda_clean.shape[0]):
         ej = row[key_ej_oda]
 
         oda_montant_total_ej = ej_to_oda_sum[ej]
