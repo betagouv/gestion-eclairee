@@ -37,7 +37,8 @@ Chorus Pro (CPRO), ODA et BUDAT. Pipeline ETL bronze/silver/gold + front DSFR.
     forcément en « Mise en paiement ») ;
   - dans les deux modes, `download_cpro` télécharge la liste (export CSV toujours
     retéléchargé, re-sauvegardé seulement si le md5 diffère de l'ETag S3 ; boucle de zips
-    sautée quand tous les `facture_<id>.zip` de l'export sont déjà présents)
+    sautée quand tous les `facture_<id>.zip` de l'export sont déjà présents) ; liste vide
+    (mode reference sans facture manquante) : aucun fichier écrit, téléchargement sauté
 - Synthèse BUDAT (lecture seule, JSON) : `uv run python scripts/synthese_budat.py <ENV_VAR> <annee>`
   (`<ENV_VAR>` nomme la variable d'env portant l'URL de la base, ex. `PROD_DB_URL` ;
   `<annee>` sélectionne l'année BUDAT ; sortie JSON sur stdout, tableaux en tableaux

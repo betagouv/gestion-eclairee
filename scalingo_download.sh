@@ -9,7 +9,8 @@
 #   ej         (default) (EJ, SERVICES) couples from the augdt
 #   reference  missing invoice references (FACTURE_NUM) from the augdt,
 #              searched with --ignore-payment-state (missing invoices are
-#              not necessarily in "Mise en paiement")
+#              not necessarily in "Mise en paiement"). When nothing is
+#              missing, no list file is written and the download is skipped.
 
 set -euo pipefail
 
@@ -82,7 +83,7 @@ if [ -n "$SKIP_TUPLES" ]; then
     DOWNLOAD_ARGS="${DOWNLOAD_ARGS} --skip-tuples ${SKIP_TUPLES}"
 fi
 
-export CMD="JSESSIONID=${JSESSIONID} ${BUILD_CMD} && JSESSIONID=${JSESSIONID} python -m gesec.data.sync.download_cpro ${DOWNLOAD_ARGS}"
+export CMD="JSESSIONID=${JSESSIONID} ${BUILD_CMD} && if [ -f /tmp/uploads/${LIST_FILE} ]; then JSESSIONID=${JSESSIONID} python -m gesec.data.sync.download_cpro ${DOWNLOAD_ARGS}; else echo 'Liste vide : aucun telechargement.'; fi"
 export APP
 
 exec script -a "$LOG_FILE" -c 'scalingo-betagouv --app "$APP" run --detached --size L "$CMD"'
