@@ -20,30 +20,40 @@ laissée vide pour éviter un filtre hasardeux.
 Les artefacts de la colonne `REF_FAC` (erreurs de tableur, montants négatifs ou
 décimaux) sont écartés : ils ne désignent aucune facture téléchargeable.
 
+La source est soit un CSV local, soit — avec `--from-storage` — le dernier
+export augdt (`budat/export_augdt_*.csv`) trouvé dans le storage.
+
 Usage :
     uv run python -m gesec.data.sync.build_missing_reference_download_list \\
         <export_csv> [--output <fichier>]
+    uv run python -m gesec.data.sync.build_missing_reference_download_list \\
+        --from-storage [--output <fichier>]
 """
 
 import argparse
+import io
 import logging
 import os
 import re
 import sys
 from collections.abc import Sequence
 
+from django.core.files.storage import default_storage
+
 from sqlalchemy import text
 
 import pandas as pd
 
 from gesec.data.pipeline import db
+from gesec.data.sync.build_download_list_from_storage import latest_augdt_key
 
 logger = logging.getLogger(__name__)
 
-CHORUS_FILE_DEFAULT = "export_augdt_20260814.csv"
 OUTPUT_DEFAULT = "liste_telechargement_missing.csv"
 REFERENCE_COLUMN = "REF_FAC"
 MONTANT_COLUMN = "MNT_FAC"
+ENCODING = "iso-8859-3"
+DELIMITER = ";"
 
 # Erreurs de tableur recopiées dans `REF_FAC` (`#NOM?`, `#VALEUR!`...) : elles
 # ne désignent aucune facture.
@@ -66,13 +76,13 @@ def _unique_montant(values: pd.Series) -> str:
     return distinct.pop() if len(distinct) == 1 else ""
 
 
-def load_reference_list(filepath: str) -> pd.DataFrame:
-    """Charge le CSV de référence et renvoie les `REF_FAC` uniques, non bruitées.
+def parse_reference_list(content: str) -> pd.DataFrame:
+    """Parse le CSV de référence et renvoie les `REF_FAC` uniques, non bruitées.
 
     Chaque référence est accompagnée de son montant (`MNT_FAC`) quand il est
     unique ; sinon `FACTURE_MONTANT` reste vide.
     """
-    df = pd.read_csv(filepath, encoding="iso-8859-3", delimiter=";", dtype="str")
+    df = pd.read_csv(io.StringIO(content), delimiter=DELIMITER, dtype="str")
     df["FACTURE_NUM"] = df[REFERENCE_COLUMN].fillna("").str.strip()
     df["FACTURE_MONTANT"] = df[MONTANT_COLUMN].fillna("").str.strip()
     df = df[df["FACTURE_NUM"] != ""]
@@ -87,6 +97,20 @@ def load_reference_list(filepath: str) -> pd.DataFrame:
     montants = df.groupby("FACTURE_NUM")["FACTURE_MONTANT"].agg(_unique_montant)
     result = montants.rename("FACTURE_MONTANT").reset_index()
     return result.sort_values(by="FACTURE_NUM").reset_index(drop=True)
+
+
+def load_reference_list(filepath: str) -> pd.DataFrame:
+    """Charge le CSV de référence depuis un fichier local."""
+    with open(filepath, encoding=ENCODING) as f:
+        return parse_reference_list(f.read())
+
+
+def load_latest_augdt() -> str:
+    """Renvoie le contenu du dernier export augdt (`budat/export_augdt_*.csv`) du storage."""
+    key = latest_augdt_key()
+    logger.info("Augdt utilisé : %s", key)
+    with default_storage.open(key, "rb") as f:
+        return f.read().decode(ENCODING)
 
 
 def load_numeros() -> list[str]:
@@ -111,11 +135,7 @@ def build_suffix_index(numeros: Sequence[str], max_length: int) -> set[str]:
     return suffixes
 
 
-def build_missing_reference_download_list(
-    reference_filepath: str,
-    output: str = OUTPUT_DEFAULT,
-) -> str | None:
-    df_reference = load_reference_list(reference_filepath)
+def _write_missing_references(df_reference: pd.DataFrame, output: str) -> str | None:
     logger.info("%d références facture dans la source", len(df_reference))
 
     if df_reference.empty:
@@ -136,9 +156,24 @@ def build_missing_reference_download_list(
         logger.info("Aucune facture manquante : aucune liste écrite.")
         return None
 
+    parent = os.path.dirname(os.path.abspath(output))
+    os.makedirs(parent, exist_ok=True)
     df_missing.to_csv(output, index=False, header=True)
     logger.info("Liste écrite : %s (%d facture(s)).", output, len(df_missing))
     return output
+
+
+def build_missing_reference_download_list(
+    reference_filepath: str,
+    output: str = OUTPUT_DEFAULT,
+) -> str | None:
+    """Construit la liste des références absentes de `gesec_facture` depuis un CSV local."""
+    return _write_missing_references(load_reference_list(reference_filepath), output)
+
+
+def build_missing_reference_download_list_from_storage(output: str = OUTPUT_DEFAULT) -> str | None:
+    """Construit la liste des références absentes de `gesec_facture` depuis le dernier augdt du storage."""
+    return _write_missing_references(parse_reference_list(load_latest_augdt()), output)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -148,14 +183,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s - %(levelname)s - %(message)s",
     )
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", nargs="?", default=CHORUS_FILE_DEFAULT, help="CSV de référence (REF_FAC)")
+    parser.add_argument("reference", nargs="?", help="CSV de référence (REF_FAC) ; inutile avec --from-storage")
+    parser.add_argument(
+        "--from-storage",
+        action="store_true",
+        help="Lit le dernier export augdt du storage au lieu d'un fichier local",
+    )
     parser.add_argument("--output", default=OUTPUT_DEFAULT, help="Fichier de sortie de la liste")
     options = parser.parse_args(argv)
 
-    build_missing_reference_download_list(
-        reference_filepath=options.reference,
-        output=options.output,
-    )
+    if options.from_storage:
+        if options.reference:
+            parser.error("ne pas passer de CSV de référence avec --from-storage")
+        build_missing_reference_download_list_from_storage(output=options.output)
+    elif options.reference:
+        build_missing_reference_download_list(reference_filepath=options.reference, output=options.output)
+    else:
+        parser.error("fournir un CSV de référence ou --from-storage")
     return 0
 
 

@@ -104,3 +104,51 @@ def test_returns_none_when_nothing_missing(tmp_path, monkeypatch):
     )
 
     assert written is None
+
+
+@pytest.fixture
+def clean_budat(s3_client):
+    """Isole le préfixe `budat/` (bucket moto partagé entre les tests de la session)."""
+    bucket = s3_client.Bucket("test-depec")
+
+    def _clear() -> None:
+        for obj in bucket.objects.filter(Prefix="budat/"):
+            obj.delete()
+
+    _clear()
+    yield
+    _clear()
+
+
+def put_augdt(s3_client, key: str, rows: list[dict]) -> None:
+    df = pd.DataFrame(rows)
+    body = df.to_csv(sep=";", index=False, encoding="iso-8859-3").encode("iso-8859-3")
+    s3_client.Bucket("test-depec").put_object(Key=key, Body=body)
+
+
+def test_from_storage_uses_latest_augdt(s3_client, clean_budat, tmp_path, monkeypatch):
+    put_augdt(s3_client, "budat/export_augdt_20260101.csv", [{"REF_FAC": "OLD", "MNT_FAC": "1"}])
+    put_augdt(
+        s3_client,
+        "budat/export_augdt_20260814.csv",
+        [{"REF_FAC": "NEW", "MNT_FAC": "2"}, {"REF_FAC": "111559524112025", "MNT_FAC": "70"}],
+    )
+    monkeypatch.setattr(module, "load_numeros", lambda: ["0111559524112025"])
+
+    output = str(tmp_path / "liste_telechargement_missing.csv")
+    written = module.build_missing_reference_download_list_from_storage(output=output)
+
+    assert written == output
+    result = pd.read_csv(output, dtype=str)
+    assert result.columns.tolist() == ["FACTURE_NUM", "FACTURE_MONTANT"]
+    assert result["FACTURE_NUM"].tolist() == ["NEW"]
+    assert result["FACTURE_MONTANT"].tolist() == ["2"]
+
+
+def test_from_storage_returns_none_when_nothing_missing(s3_client, clean_budat, tmp_path, monkeypatch):
+    put_augdt(s3_client, "budat/export_augdt_20260814.csv", [{"REF_FAC": "123", "MNT_FAC": "5"}])
+    monkeypatch.setattr(module, "load_numeros", lambda: ["FAC-123"])
+
+    written = module.build_missing_reference_download_list_from_storage(output=str(tmp_path / "liste.csv"))
+
+    assert written is None
