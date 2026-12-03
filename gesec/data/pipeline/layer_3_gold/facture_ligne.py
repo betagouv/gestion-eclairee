@@ -39,6 +39,7 @@ from gesec.data.pipeline.layer_3_gold import extract_pdf
 from gesec.data.pipeline.layer_3_gold.constants import UGAP_SIREN
 from gesec.data.pipeline.layer_3_gold.schemas import (
     GoldCproExportFactureLigne,
+    GoldExtractPdfCheck,
     GoldFournisseurInFine,
     GoldUgapLigne,
     UgapLigneStatus,
@@ -64,12 +65,14 @@ def transform_to_gold(
     factur_x_table_name: str = SILVER_FACTUR_X_LIGNE_DEFAULT_TABLE_NAME,
     facture_xml_table_name: str = SILVER_FACTURE_XML_LIGNE_DEFAULT_TABLE_NAME,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    pdf_check_writer: TableWriter | None = None,
 ) -> Iterator[GoldCproExportFactureLigne]:
     """Prend en priorité les lignes de facture XML, puis celles de factur-x.
 
     Itère les lignes silver une à une, sans charger les tables entières. Le set
     des `id_cpro` couverts par le XML est conservé en mémoire pour exclure les
-    factures déjà traitées côté Factur-X.
+    factures déjà traitées côté Factur-X. `pdf_check_writer`, si fourni, reçoit
+    le check de cohérence de chaque facture extraite en PDF.
     """
 
     xml_id_cpros = load_xml_id_cpros(facture_xml_table_name)
@@ -83,7 +86,9 @@ def transform_to_gold(
             covered_ids.add(line.id_cpro)
             yield GoldCproExportFactureLigne(**line.model_dump(), source="factur-x")
 
-    yield from extract_pdf.transform_to_gold(covered_ids=covered_ids, batch_size=batch_size)
+    yield from extract_pdf.transform_to_gold(
+        covered_ids=covered_ids, batch_size=batch_size, check_writer=pdf_check_writer
+    )
 
 
 def is_ugap_facture(fournisseur_identifiant: Optional[str]) -> bool:
@@ -225,13 +230,19 @@ def process_to_gold(
     silver_ugap_table_name: str = SILVER_UGAP_DEFAULT_TABLE_NAME,
     silver_facture_xml_facture_table_name: str = SILVER_FACTURE_XML_FACTURE_DEFAULT_TABLE_NAME,
 ) -> None:
-    with TableWriter(TABLE_NAME, GoldCproExportFactureLigne) as gold_writer:
+    with (
+        TableWriter(TABLE_NAME, GoldCproExportFactureLigne) as gold_writer,
+        TableWriter(extract_pdf.CHECK_TABLE_NAME, GoldExtractPdfCheck) as check_writer,
+    ):
         gold_writer.add_all(
             transform_to_gold(
-                factur_x_table_name=silver_factur_x_table_name, facture_xml_table_name=silver_facture_xml_table_name
+                factur_x_table_name=silver_factur_x_table_name,
+                facture_xml_table_name=silver_facture_xml_table_name,
+                pdf_check_writer=check_writer,
             )
         )
     logger.info(f"Saved {gold_writer.written} rows in {TABLE_NAME}")
+    logger.info(f"Saved {check_writer.written} rows in {extract_pdf.CHECK_TABLE_NAME}")
 
     with create_engine().begin() as conn:
         for index_name, columns in INDEXES:

@@ -14,7 +14,6 @@ import argparse
 import json
 import os
 import sys
-from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
@@ -22,16 +21,6 @@ import sqlalchemy
 from sqlalchemy import Engine, inspect, text
 
 Tableau = list[list[Any]]
-
-LINE_TOLERANCE = Decimal("0.05")
-TOTAL_TOLERANCE = Decimal("0.05")
-
-
-@dataclass(frozen=True)
-class TotauxFacture:
-    mt_ht: Decimal
-    mt_ttc: Decimal
-    montant_tva: Decimal
 
 
 def create_engine(env_var: str) -> Engine:
@@ -320,20 +309,6 @@ def enrichissement_ugap(engine: Engine, annee: str) -> dict[str, Any]:
     return {"tableau": tableau, "reliquat": reliquat_tableau}
 
 
-def montant_factures(engine: Engine, annee: str) -> dict[str, float]:
-    rows = fetch_all(
-        engine,
-        """
-        select id_cpro, sum(montant) as montant
-        from gesec_meta_budat
-        where annee = :annee
-        group by id_cpro
-        """,
-        {"annee": annee},
-    )
-    return {r["id_cpro"]: round(float(r["montant"] or 0), 2) for r in rows}
-
-
 def extraction_pdf(engine: Engine, annee: str) -> dict[str, Any]:
     empty: dict[str, Any] = {
         "statuts": [["statut", "factures", "part", "pages", "page_moy", "montant"]],
@@ -512,116 +487,56 @@ def echecs_silver(engine: Engine, annee: str) -> Tableau:
     return tableau
 
 
-def derive_montants(
-    ht: Decimal | None,
-    ttc: Decimal | None,
-    tva: Decimal | None,
-    totals: TotauxFacture,
-) -> tuple[Decimal, Decimal, Decimal] | None:
-    tva_rate = totals.montant_tva / totals.mt_ht if totals.mt_ht else None
-    ttc_rate = totals.mt_ttc / totals.mt_ht if totals.mt_ht else None
-    if tva is None and ht is not None and tva_rate is not None:
-        tva = ht * tva_rate
-        if ttc is None:
-            ttc = ht + tva
-    if ttc is None and ht is not None and ttc_rate is not None:
-        ttc = ht * ttc_rate
-        if tva is None:
-            tva = ttc - ht
-    if ht is None or ttc is None or tva is None:
-        return None
-    return ht, ttc, tva
-
-
-def within_tolerance(total: Decimal, expected: Decimal) -> bool:
-    return abs(total - expected) <= abs(expected) * TOTAL_TOLERANCE
-
-
-def _motif_rejet(lignes: list[dict[str, Any]], totals: TotauxFacture) -> str:
-    sum_ht = Decimal("0")
-    sum_ttc = Decimal("0")
-    for ligne in lignes:
-        amounts = derive_montants(
-            ligne["line_amount_excl_tax"],
-            ligne["line_amount_incl_tax"],
-            ligne["line_amount_vat"],
-            totals,
-        )
-        if amounts is None:
-            return "Montants incomplets"
-        ht, ttc, tva = amounts
-        if abs(ht + tva - ttc) > abs(ttc) * LINE_TOLERANCE:
-            return "HT + TVA != TTC ligne"
-        sum_ht += ht
-        sum_ttc += ttc
-    if not within_tolerance(sum_ht, totals.mt_ht) or not within_tolerance(sum_ttc, totals.mt_ttc):
-        return "Totaux PDF hors tolérance"
-    return "autre"
-
-
 def rejets_gold(engine: Engine, annee: str) -> Tableau:
+    """Motifs de rejet lus dans `gold_extract_pdf_check`, persistés au moment du check gold.
+
+    Deux cas ne passent pas par ce check : les succès silver sans lignes silver
+    (`sans lignes silver`) et les succès silver sans check ni lignes gold du tout
+    (`check absent`, données produites avant la persistance du check).
+    """
     tableau: Tableau = [["motif", "factures", "part", "montant"]]
-    if not table_exists(engine, "silver_extract_pdf_facture"):
+    if not table_exists(engine, "silver_extract_pdf_facture") or not table_exists(engine, "gold_extract_pdf_check"):
         return tableau
-    succes = fetch_all(
+    rows = fetch_all(
         engine,
         """
-        select distinct s.id_cpro
-        from silver_extract_pdf_facture s
-        join gesec_meta_budat b on b.id_cpro = s.id_cpro and b.annee = :annee
-        where s.status = 'success'
+        with rejets as (
+            select c.id_cpro, c.motif
+            from gold_extract_pdf_check c
+            join gesec_meta_budat b on b.id_cpro = c.id_cpro and b.annee = :annee
+            where c.status = 'rejected'
+            union all
+            select s.id_cpro, 'sans lignes silver'
+            from silver_extract_pdf_facture s
+            join gesec_meta_budat b on b.id_cpro = s.id_cpro and b.annee = :annee
+            where s.status = 'success'
+                and not exists (select 1 from silver_extract_pdf_ligne l where l.id_cpro = s.id_cpro)
+            union all
+            select s.id_cpro, 'check absent'
+            from silver_extract_pdf_facture s
+            join gesec_meta_budat b on b.id_cpro = s.id_cpro and b.annee = :annee
+            where s.status = 'success'
+                and not exists (select 1 from gold_extract_pdf_check c where c.id_cpro = s.id_cpro)
+                and not exists (select 1 from gesec_facture_ligne l where l.id_cpro = s.id_cpro)
+        ),
+        fm as (
+            select id_cpro, sum(montant) as montant
+            from gesec_meta_budat where annee = :annee group by id_cpro
+        )
+        select
+            coalesce(r.motif, 'autre') as motif,
+            count(*) as factures,
+            coalesce(sum(f.montant), 0) as montant
+        from rejets r
+        left join fm f on f.id_cpro = r.id_cpro
+        group by r.motif
+        order by count(*) desc
         """,
         {"annee": annee},
     )
-    en_gold = {
-        r["id_cpro"]
-        for r in fetch_all(engine, "select distinct id_cpro from gesec_facture_ligne where source like 'extract_pdf:%'")
-    }
-    rejetes = [r["id_cpro"] for r in succes if r["id_cpro"] not in en_gold]
-    if not rejetes:
-        return tableau
-    montants = montant_factures(engine, annee)
-    lignes_rows = fetch_all(
-        engine,
-        """
-        select id_cpro, line_amount_excl_tax, line_amount_incl_tax, line_amount_vat
-        from silver_extract_pdf_ligne
-        where id_cpro = any(:ids)
-        """,
-        {"ids": rejetes},
-    )
-    lignes: dict[str, list[dict[str, Any]]] = {}
-    for row in lignes_rows:
-        lignes.setdefault(row["id_cpro"], []).append(row)
-    fact_rows = fetch_all(
-        engine,
-        """
-        select identifiant_chorus_pro, mt_ht, mt_ttc, montant_tva
-        from gesec_facture
-        where identifiant_chorus_pro = any(:ids)
-        """,
-        {"ids": rejetes},
-    )
-    factures = {
-        r["identifiant_chorus_pro"]: TotauxFacture(mt_ht=r["mt_ht"], mt_ttc=r["mt_ttc"], montant_tva=r["montant_tva"])
-        for r in fact_rows
-    }
-    compteurs: dict[str, list[float]] = {}
-    for id_cpro in rejetes:
-        totals = factures.get(id_cpro)
-        lignes_facture = lignes.get(id_cpro, [])
-        if totals is None:
-            motif = "en-tête absent"
-        elif not lignes_facture:
-            motif = "sans lignes silver"
-        else:
-            motif = _motif_rejet(lignes_facture, totals)
-        entry = compteurs.setdefault(motif, [0.0, 0.0])
-        entry[0] += 1
-        entry[1] += montants.get(id_cpro, 0.0)
-    total = sum(v[0] for v in compteurs.values())
-    for motif, (n, m) in sorted(compteurs.items(), key=lambda kv: kv[1][0], reverse=True):
-        tableau.append([motif, int(n), pct(n, total), round(m, 2)])
+    total = sum(r["factures"] for r in rows)
+    for r in rows:
+        tableau.append([r["motif"], r["factures"], pct(r["factures"], total), round(float(r["montant"]), 2)])
     return tableau
 
 

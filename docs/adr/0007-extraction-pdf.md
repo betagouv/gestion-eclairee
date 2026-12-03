@@ -55,6 +55,14 @@ via les taux de l'en-tête puis valide la facture avant insertion : cohérence
 `HT + TVA = TTC` à 5 % du TTC par ligne, totaux à 5 % de l'en-tête. Une
 incohérence rejette toute la facture.
 
+Le résultat de ce check est persisté au moment du check dans
+`gold_extract_pdf_check` (une ligne par facture PDF vue au gold : `ok`, ou
+`rejected` avec le motif : en-tête absent, montants incomplets,
+`HT + TVA != TTC ligne`, totaux hors tolérance), écrite par
+`gold.facture_ligne` en même temps que les lignes. `scripts/synthese_budat.py`
+lit cette table pour diagnostiquer les rejets sans recalculer les tolérances ;
+les succès silver sans lignes silver ni check y sont comptés à part.
+
 La construction des lignes gold se fait dans `gold.facture_ligne` :
 `transform_to_gold` émet les lignes XML, puis Factur-X, puis les lignes PDF des
 seules factures sans aucune ligne XML/Factur-X. L'objet PDF est porté par

@@ -71,6 +71,28 @@ class GoldCproExportFactureLigne(BaseModel):
     currency: str
 
 
+ExtractPdfCheckStatus = Literal["ok", "rejected"]
+
+ExtractPdfRejetMotif = Literal[
+    "en-tête absent",
+    "montants incomplets",
+    "HT + TVA != TTC ligne",
+    "totaux hors tolérance",
+]
+
+
+class GoldExtractPdfCheck(BaseModel):
+    """Résultat du check de cohérence d'une facture extraite en PDF, persisté au gold.
+
+    Une ligne par facture PDF vue par `gold.facture_ligne` : `ok` quand les lignes
+    sont insérées, `rejected` avec le `motif` sinon.
+    """
+
+    id_cpro: str
+    status: ExtractPdfCheckStatus
+    motif: Optional[ExtractPdfRejetMotif] = None
+
+
 class GoldFournisseurInFine(BaseModel):
     id_cpro: str
     line_id: str
