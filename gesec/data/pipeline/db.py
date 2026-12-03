@@ -39,15 +39,21 @@ _TYPE_MAPPING: dict[Any, type[TypeEngine]] = {
 }
 
 
-def create_engine() -> Engine:
-    db_url = get_data_database_url()
-    if db_url.startswith("postgres://"):
-        db_url = "postgresql+psycopg://" + db_url.removeprefix("postgres://")
-    elif db_url.startswith("postgresql://"):
-        db_url = "postgresql+psycopg://" + db_url.removeprefix("postgresql://")
+_engine: Engine | None = None
 
-    # Create SQLAlchemy engine
-    return sqlalchemy.create_engine(db_url)
+
+def create_engine() -> Engine:
+    """Moteur SQLAlchemy unique pour le process : son pool est réutilisé au lieu
+    d'accumuler une pool par appel (épuisement des connexions du serveur)."""
+    global _engine
+    if _engine is None:
+        db_url = get_data_database_url()
+        if db_url.startswith("postgres://"):
+            db_url = "postgresql+psycopg://" + db_url.removeprefix("postgres://")
+        elif db_url.startswith("postgresql://"):
+            db_url = "postgresql+psycopg://" + db_url.removeprefix("postgresql://")
+        _engine = sqlalchemy.create_engine(db_url, pool_pre_ping=True)
+    return _engine
 
 
 def execute_sql(statement: Executable, parameters: Optional[_CoreAnyExecuteParams] = None) -> Sequence[Row[Any]]:
