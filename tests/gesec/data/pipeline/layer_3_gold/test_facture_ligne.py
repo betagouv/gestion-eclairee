@@ -1,22 +1,57 @@
+from collections.abc import Iterator
 from datetime import date
 from decimal import Decimal
 from typing import Any, Optional
 
+import psycopg
+import pytest
+from psycopg import sql
+
+from gesec.data.db import get_data_database_url
+from gesec.data.pipeline.db import TableWriter, load_rows_from_table
+from gesec.data.pipeline.layer_2_silver.cpro_export_factur_x_ligne import (
+    DEFAULT_TABLE_NAME as SILVER_FACTUR_X_LIGNE_TABLE_NAME,
+)
+from gesec.data.pipeline.layer_2_silver.cpro_export_facture_xml_facture import (
+    DEFAULT_TABLE_NAME as SILVER_FACTURE_XML_FACTURE_TABLE_NAME,
+)
+from gesec.data.pipeline.layer_2_silver.cpro_export_facture_xml_ligne import (
+    DEFAULT_TABLE_NAME as SILVER_FACTURE_XML_LIGNE_TABLE_NAME,
+)
+from gesec.data.pipeline.layer_2_silver.cpro_export_factures import (
+    DEFAULT_TABLE_NAME as SILVER_FACTURE_DEFAULT_TABLE_NAME,
+)
+from gesec.data.pipeline.layer_2_silver.extract_pdf_ligne import DEFAULT_TABLE_NAME as SILVER_PDF_LIGNE_TABLE_NAME
 from gesec.data.pipeline.layer_2_silver.schemas import (
     SilverCproExportFacture,
     SilverCproExportFactureXmlFacture,
+    SilverCproExportFactureXmlLigne,
+    SilverCproExportFacturXLigne,
+    SilverExtractPdfLigne,
     SilverUgapExportFacture,
 )
+from gesec.data.pipeline.layer_2_silver.ugap_export_factures import (
+    DEFAULT_TABLE_NAME as SILVER_UGAP_DEFAULT_TABLE_NAME,
+)
 from gesec.data.pipeline.layer_3_gold.constants import UGAP_SIREN
+from gesec.data.pipeline.layer_3_gold.extract_pdf import CHECK_TABLE_NAME
 from gesec.data.pipeline.layer_3_gold.facture_ligne import (
+    FOURNISSEUR_IN_FINE_TABLE_NAME,
+    TABLE_NAME,
+    UGAP_LIGNE_TABLE_NAME,
     build_ugap_ligne,
     extract_numero_commande_ugap,
-    is_ugap_facture,
-    match_ugap,
+    iter_ugap_matches,
+    match_ugap_window,
     normalize_reference,
+    process_to_gold,
     resolve_fournisseur_in_fine,
 )
-from gesec.data.pipeline.layer_3_gold.schemas import GoldCproExportFactureLigne
+from gesec.data.pipeline.layer_3_gold.schemas import (
+    GoldCproExportFactureLigne,
+    GoldFournisseurInFine,
+    GoldUgapLigne,
+)
 
 
 def silver_facture(
@@ -56,6 +91,28 @@ def silver_facture_xml(
         xml_schema="UBL-Invoice-2",
         numero="700123456789",
         delivery_id=delivery_id,
+    )
+
+
+def silver_xml_ligne(
+    id_cpro: str = "cpro-1",
+    line_id: str = "00010",
+    item_reference: str = "7000001",
+) -> SilverCproExportFactureXmlLigne:
+    return SilverCproExportFactureXmlLigne(
+        id_cpro=id_cpro,
+        xml_schema="UBL-Invoice-2",
+        line_id=line_id,
+        item_name="Article",
+        item_description="Description",
+        item_reference=item_reference,
+        quantity=Decimal("1"),
+        quantity_unit_code="",
+        unit_price=Decimal("100"),
+        line_amount_excl_tax=Decimal("100"),
+        line_amount_incl_tax=Decimal("120"),
+        line_amount_vat=Decimal("20"),
+        currency="EUR",
     )
 
 
@@ -124,6 +181,22 @@ def gold_line(
     return GoldCproExportFactureLigne(**values)
 
 
+def run_window(
+    ugap_lines: list[SilverUgapExportFacture],
+    id_cpros_by_commande: dict[str, list[str]],
+    gold_lines: list[GoldCproExportFactureLigne],
+) -> tuple[list[GoldUgapLigne], list[GoldFournisseurInFine]]:
+    """Reproduit l'ordre de lecture du stream (ORDER BY source, source_idx)."""
+    ordered = sorted(ugap_lines, key=lambda line: (line.source, line.source_idx))
+    gold_by_id: dict[str, list[GoldCproExportFactureLigne]] = {}
+    for line in gold_lines:
+        gold_by_id.setdefault(line.id_cpro, []).append(line)
+    results = list(match_ugap_window(ordered, id_cpros_by_commande, gold_by_id))
+    suivi = [s for s, _ in results]
+    enrichment = [e for _, e in results if e is not None]
+    return suivi, enrichment
+
+
 def test_normalize_reference():
     assert normalize_reference(None) is None
     assert normalize_reference("  ") is None
@@ -131,13 +204,6 @@ def test_normalize_reference():
     assert normalize_reference("005650607") == "5650607"
     assert normalize_reference("0") == "0"
     assert normalize_reference("ABC/001") == "ABC/001"
-
-
-def test_is_ugap_facture():
-    assert is_ugap_facture(UGAP_SIREN) is True
-    assert is_ugap_facture(f"{UGAP_SIREN}0001") is True
-    assert is_ugap_facture("123456789") is False
-    assert is_ugap_facture(None) is False
 
 
 def test_extract_numero_commande_ugap():
@@ -192,24 +258,23 @@ def test_build_ugap_ligne():
     assert suivi.status == "matched"
 
 
-def test_match_ugap_requires_xml_metadata():
-    factures = [silver_facture(numero="900000001", id_cpro="cpro-1")]
-    gold_lines = [gold_line(id_cpro="cpro-1", line_id="00010", item_reference="7000001")]
-    ugap_lines = [silver_ugap_line(numero="900000001", article="7000001")]
-
-    suivi, enrichment = match_ugap(factures, [], ugap_lines, gold_lines)
+def test_match_ugap_window_requires_xml_metadata():
+    suivi, enrichment = run_window(
+        [silver_ugap_line(numero="900000001", article="7000001")],
+        {},
+        [gold_line(id_cpro="cpro-1", line_id="00010", item_reference="7000001")],
+    )
 
     assert enrichment == []
     assert [(row.status, row.id_cpro) for row in suivi] == [("facture_inconnue", None)]
 
 
-def test_match_ugap_enriches_matched_gold_line():
-    factures = [silver_facture(numero="900000002", id_cpro="cpro-1")]
-    xml_factures = [silver_facture_xml(id_cpro="cpro-1")]
-    gold_lines = [gold_line(id_cpro="cpro-1", line_id="00010", item_reference="7000001")]
-    ugap_lines = [silver_ugap_line(numero="900000001", article="7000001")]
-
-    suivi, enrichment = match_ugap(factures, xml_factures, ugap_lines, gold_lines)
+def test_match_ugap_window_enriches_matched_gold_line():
+    suivi, enrichment = run_window(
+        [silver_ugap_line(numero="900000001", article="7000001")],
+        {"900000001": ["cpro-1"]},
+        [gold_line(id_cpro="cpro-1", line_id="00010", item_reference="7000001")],
+    )
 
     assert len(enrichment) == 1
     assert enrichment[0].id_cpro == "cpro-1"
@@ -225,31 +290,26 @@ def test_match_ugap_enriches_matched_gold_line():
     )
 
 
-def test_match_ugap_normalizes_references():
-    factures = [silver_facture(numero="900000002", id_cpro="cpro-1")]
-    xml_factures = [silver_facture_xml(id_cpro="cpro-1")]
-    gold_lines = [gold_line(id_cpro="cpro-1", line_id="00010", item_reference="000000000007000001")]
-    ugap_lines = [silver_ugap_line(numero="00900000001", article="0007000001")]
-
-    suivi, enrichment = match_ugap(factures, xml_factures, ugap_lines, gold_lines)
+def test_match_ugap_window_normalizes_references():
+    suivi, enrichment = run_window(
+        [silver_ugap_line(numero="00900000001", article="0007000001")],
+        {"900000001": ["cpro-1"]},
+        [gold_line(id_cpro="cpro-1", line_id="00010", item_reference="000000000007000001")],
+    )
 
     assert enrichment[0].fournisseur_in_fine_siren == "343059564"
     assert [row.status for row in suivi] == ["matched"]
 
 
-def test_match_ugap_enriches_all_commande_factures():
-    factures = [
-        silver_facture(numero="900000003", id_cpro="cpro-b"),
-        silver_facture(numero="900000002", id_cpro="cpro-a"),
-    ]
-    xml_factures = [silver_facture_xml(id_cpro="cpro-b"), silver_facture_xml(id_cpro="cpro-a")]
-    gold_lines = [
-        gold_line(id_cpro="cpro-b", line_id="00010", item_reference="7000001"),
-        gold_line(id_cpro="cpro-a", line_id="00010", item_reference="7000001"),
-    ]
-    ugap_lines = [silver_ugap_line(numero="900000001", article="7000001")]
-
-    suivi, enrichment = match_ugap(factures, xml_factures, ugap_lines, gold_lines)
+def test_match_ugap_window_enriches_all_commande_factures():
+    suivi, enrichment = run_window(
+        [silver_ugap_line(numero="900000001", article="7000001")],
+        {"900000001": ["cpro-a", "cpro-b"]},
+        [
+            gold_line(id_cpro="cpro-b", line_id="00010", item_reference="7000001"),
+            gold_line(id_cpro="cpro-a", line_id="00010", item_reference="7000001"),
+        ],
+    )
 
     assert {(row.id_cpro, row.fournisseur_in_fine_siren) for row in enrichment} == {
         ("cpro-a", "343059564"),
@@ -261,19 +321,15 @@ def test_match_ugap_enriches_all_commande_factures():
     ]
 
 
-def test_match_ugap_flags_ligne_absente():
-    factures = [
-        silver_facture(numero="900000003", id_cpro="cpro-b"),
-        silver_facture(numero="900000002", id_cpro="cpro-a"),
-    ]
-    xml_factures = [silver_facture_xml(id_cpro="cpro-b"), silver_facture_xml(id_cpro="cpro-a")]
-    gold_lines = [
-        gold_line(id_cpro="cpro-a", line_id="00010", item_reference="9999999"),
-        gold_line(id_cpro="cpro-b", line_id="00010", item_reference="8888888"),
-    ]
-    ugap_lines = [silver_ugap_line(numero="900000001", article="7000001")]
-
-    suivi, enrichment = match_ugap(factures, xml_factures, ugap_lines, gold_lines)
+def test_match_ugap_window_flags_ligne_absente():
+    suivi, enrichment = run_window(
+        [silver_ugap_line(numero="900000001", article="7000001")],
+        {"900000001": ["cpro-a", "cpro-b"]},
+        [
+            gold_line(id_cpro="cpro-a", line_id="00010", item_reference="9999999"),
+            gold_line(id_cpro="cpro-b", line_id="00010", item_reference="8888888"),
+        ],
+    )
 
     assert enrichment == []
     assert len(suivi) == 1
@@ -285,12 +341,12 @@ def test_match_ugap_flags_ligne_absente():
     )
 
 
-def test_match_ugap_flags_facture_inconnue():
-    factures = [silver_facture(numero="900000002", id_cpro="cpro-1")]
-    xml_factures = [silver_facture_xml(id_cpro="cpro-1")]
-    ugap_lines = [silver_ugap_line(numero="999999999", article="7000001")]
-
-    suivi, enrichment = match_ugap(factures, xml_factures, ugap_lines, [])
+def test_match_ugap_window_flags_facture_inconnue():
+    suivi, enrichment = run_window(
+        [silver_ugap_line(numero="999999999", article="7000001")],
+        {"900000001": ["cpro-1"]},
+        [],
+    )
 
     assert enrichment == []
     assert len(suivi) == 1
@@ -301,88 +357,197 @@ def test_match_ugap_flags_facture_inconnue():
     )
 
 
-def test_match_ugap_ignores_non_ugap_factures():
-    factures = [silver_facture(numero="900000001", id_cpro="cpro-1", fournisseur_identifiant="123456789")]
-    xml_factures = [silver_facture_xml(id_cpro="cpro-1")]
-    gold_lines = [gold_line(id_cpro="cpro-1", line_id="00010", item_reference="7000001")]
-    ugap_lines = [silver_ugap_line(numero="900000001", article="7000001")]
-
-    suivi, enrichment = match_ugap(factures, xml_factures, ugap_lines, gold_lines)
-
-    assert enrichment == []
-    assert [row.status for row in suivi] == ["facture_inconnue"]
-
-
-def test_match_ugap_ignores_invalid_delivery_id():
-    factures = [silver_facture(numero="900000002", id_cpro="cpro-1")]
-    xml_factures = [
-        silver_facture_xml(id_cpro="cpro-1", delivery_id=None),
-        silver_facture_xml(id_cpro="cpro-1", delivery_id="abc"),
-    ]
-    gold_lines = [gold_line(id_cpro="cpro-1", line_id="00010", item_reference="7000001")]
-    ugap_lines = [silver_ugap_line(numero="900000001", article="7000001")]
-
-    suivi, enrichment = match_ugap(factures, xml_factures, ugap_lines, gold_lines)
-
-    assert enrichment == []
-    assert [row.status for row in suivi] == ["facture_inconnue"]
-
-
-def test_match_ugap_matches_only_relevant_gold_lines():
-    factures = [
-        silver_facture(numero="900000002", id_cpro="cpro-1"),
-        silver_facture(numero="900000003", id_cpro="cpro-2"),
-    ]
-    xml_factures = [silver_facture_xml(id_cpro="cpro-1")]
-    gold_lines = [
-        gold_line(id_cpro="cpro-1", line_id="00010", item_reference="1111111"),
-        gold_line(id_cpro="cpro-1", line_id="00020", item_reference="7000001"),
-        gold_line(id_cpro="cpro-1", line_id="00030", item_reference="2222222"),
-    ]
-    ugap_lines = [silver_ugap_line(numero="900000001", article="7000001")]
-
-    suivi, enrichment = match_ugap(factures, xml_factures, ugap_lines, gold_lines)
+def test_match_ugap_window_matches_only_relevant_gold_lines():
+    suivi, enrichment = run_window(
+        [silver_ugap_line(numero="900000001", article="7000001")],
+        {"900000001": ["cpro-1"]},
+        [
+            gold_line(id_cpro="cpro-1", line_id="00010", item_reference="1111111"),
+            gold_line(id_cpro="cpro-1", line_id="00020", item_reference="7000001"),
+            gold_line(id_cpro="cpro-1", line_id="00030", item_reference="2222222"),
+        ],
+    )
 
     assert [(row.line_id, row.fournisseur_in_fine_siren) for row in enrichment] == [("00020", "343059564")]
     assert [(row.status, row.line_id) for row in suivi] == [("matched", "00020")]
 
 
-def test_match_ugap_conflicting_suppliers_last_sorted_wins():
-    factures = [silver_facture(numero="900000002", id_cpro="cpro-1")]
-    xml_factures = [silver_facture_xml(id_cpro="cpro-1")]
-    gold_lines = [gold_line(id_cpro="cpro-1", line_id="00010", item_reference="7000001")]
-    ugap_lines = [
-        silver_ugap_line(
-            source="ugap/b.xlsx",
-            source_idx="1",
-            numero="900000001",
-            article="7000001",
-            designation_titulaire_marche="B",
-            siren_titulaire_1="222222222",
-        ),
-        silver_ugap_line(
-            source="ugap/a.xlsx",
-            source_idx="2",
-            numero="900000001",
-            article="7000001",
-            designation_titulaire_marche="A",
-            siren_titulaire_1="111111111",
-        ),
-    ]
+def test_match_ugap_window_yields_enrichment_in_stream_order():
+    suivi, enrichment = run_window(
+        [
+            silver_ugap_line(
+                source="ugap/b.xlsx",
+                source_idx="1",
+                numero="900000001",
+                article="7000001",
+                designation_titulaire_marche="B",
+                siren_titulaire_1="222222222",
+            ),
+            silver_ugap_line(
+                source="ugap/a.xlsx",
+                source_idx="2",
+                numero="900000001",
+                article="7000001",
+                designation_titulaire_marche="A",
+                siren_titulaire_1="111111111",
+            ),
+        ],
+        {"900000001": ["cpro-1"]},
+        [gold_line(id_cpro="cpro-1", line_id="00010", item_reference="7000001")],
+    )
 
-    suivi, enrichment = match_ugap(factures, xml_factures, ugap_lines, gold_lines)
-
-    assert enrichment[0].fournisseur_in_fine_designation == "B"
-    assert enrichment[0].fournisseur_in_fine_siren == "222222222"
+    assert [row.fournisseur_in_fine_designation for row in enrichment] == ["A", "B"]
     assert [(row.status, row.source) for row in suivi] == [("matched", "ugap/a.xlsx"), ("matched", "ugap/b.xlsx")]
 
 
-def test_match_ugap_without_export_lines_keeps_no_enrichment():
-    factures = [silver_facture(numero="900000002", id_cpro="cpro-1")]
-    xml_factures = [silver_facture_xml(id_cpro="cpro-1")]
-    gold_lines = [gold_line(id_cpro="cpro-1"), gold_line(id_cpro="cpro-1", line_id="00020")]
-
-    suivi, enrichment = match_ugap(factures, xml_factures, [], gold_lines)
+def test_match_ugap_window_without_export_lines_keeps_no_enrichment():
+    suivi, enrichment = run_window(
+        [],
+        {"900000001": ["cpro-1"]},
+        [gold_line(id_cpro="cpro-1"), gold_line(id_cpro="cpro-1", line_id="00020")],
+    )
 
     assert enrichment == []
     assert suivi == []
+
+
+_UGAP_TABLES = (
+    "gesec_facture",
+    SILVER_FACTURE_DEFAULT_TABLE_NAME,
+    SILVER_FACTURE_XML_FACTURE_TABLE_NAME,
+    SILVER_FACTURE_XML_LIGNE_TABLE_NAME,
+    SILVER_FACTUR_X_LIGNE_TABLE_NAME,
+    SILVER_PDF_LIGNE_TABLE_NAME,
+    SILVER_UGAP_DEFAULT_TABLE_NAME,
+    TABLE_NAME,
+    CHECK_TABLE_NAME,
+    UGAP_LIGNE_TABLE_NAME,
+    FOURNISSEUR_IN_FINE_TABLE_NAME,
+)
+
+_FACTURE_DDL = """
+CREATE TABLE gesec_facture (
+    identifiant_chorus_pro TEXT PRIMARY KEY,
+    mt_ht NUMERIC,
+    mt_ttc NUMERIC,
+    montant_tva NUMERIC
+)
+"""
+
+
+@pytest.fixture
+def ugap_tables() -> Iterator[None]:
+    connection = psycopg.connect(get_data_database_url())
+    with connection.cursor() as cur:
+        for table in _UGAP_TABLES:
+            cur.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(table)))
+        cur.execute(_FACTURE_DDL)
+        cur.execute("INSERT INTO gesec_facture VALUES ('cpro-1', 100, 120, 20), ('cpro-2', 100, 120, 20)")
+    connection.commit()
+    connection.close()
+    yield
+    connection = psycopg.connect(get_data_database_url())
+    with connection.cursor() as cur:
+        for table in _UGAP_TABLES:
+            cur.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(table)))
+    connection.commit()
+    connection.close()
+
+
+def _populate_ugap_sources() -> None:
+    with (
+        TableWriter(SILVER_FACTUR_X_LIGNE_TABLE_NAME, SilverCproExportFacturXLigne),
+        TableWriter(SILVER_PDF_LIGNE_TABLE_NAME, SilverExtractPdfLigne),
+        TableWriter(SILVER_FACTURE_DEFAULT_TABLE_NAME, SilverCproExportFacture) as writer,
+    ):
+        writer.add_all(
+            [
+                silver_facture(numero="900000002", id_cpro="cpro-1"),
+                silver_facture(numero="900000003", id_cpro="cpro-2", fournisseur_identifiant="123456789"),
+            ]
+        )
+    with TableWriter(SILVER_FACTURE_XML_FACTURE_TABLE_NAME, SilverCproExportFactureXmlFacture) as writer:
+        writer.add_all(
+            [
+                silver_facture_xml(id_cpro="cpro-1", delivery_id="0900000001-0080000002"),
+                silver_facture_xml(id_cpro="cpro-2", delivery_id="0900000002-0080000002"),
+            ]
+        )
+    with TableWriter(SILVER_FACTURE_XML_LIGNE_TABLE_NAME, SilverCproExportFactureXmlLigne) as writer:
+        writer.add_all(
+            [
+                silver_xml_ligne(id_cpro="cpro-1", line_id="00010", item_reference="7000001"),
+                silver_xml_ligne(id_cpro="cpro-1", line_id="00020", item_reference="9999999"),
+                silver_xml_ligne(id_cpro="cpro-2", line_id="00010", item_reference="7000001"),
+            ]
+        )
+    with TableWriter(TABLE_NAME, GoldCproExportFactureLigne) as writer:
+        writer.add_all(
+            [
+                gold_line(id_cpro="cpro-1", line_id="00010", item_reference="7000001"),
+                gold_line(id_cpro="cpro-1", line_id="00020", item_reference="9999999"),
+                gold_line(id_cpro="cpro-2", line_id="00010", item_reference="7000001"),
+            ]
+        )
+
+
+@pytest.mark.django_db(transaction=True, databases="__all__")
+def test_iter_ugap_matches_streams_by_window(ugap_tables: None) -> None:
+    _populate_ugap_sources()
+    ugap_lines = [
+        silver_ugap_line(source="ugap/a.xlsx", source_idx="1", numero="900000001", article="7000001"),
+        silver_ugap_line(source="ugap/a.xlsx", source_idx="2", numero="900000001", article="8888888"),
+        silver_ugap_line(source="ugap/b.xlsx", source_idx="1", numero="555555555", article="7000001"),
+    ]
+    with TableWriter(SILVER_UGAP_DEFAULT_TABLE_NAME, SilverUgapExportFacture) as writer:
+        writer.add_all(ugap_lines)
+
+    results = list(iter_ugap_matches(batch_size=1))
+
+    suivi = [s for s, _ in results]
+    assert [(row.source, row.source_idx, row.status, row.id_cpro, row.line_id) for row in suivi] == [
+        ("ugap/a.xlsx", "1", "matched", "cpro-1", "00010"),
+        ("ugap/a.xlsx", "2", "ligne_absente", "cpro-1", ""),
+        ("ugap/b.xlsx", "1", "facture_inconnue", None, ""),
+    ]
+    enrichment = [e for _, e in results if e is not None]
+    assert [(row.id_cpro, row.line_id) for row in enrichment] == [("cpro-1", "00010")]
+    assert suivi[1].status_details == "article absent des 1 factures de la commande"
+
+
+@pytest.mark.django_db(transaction=True, databases="__all__")
+def test_process_to_gold_ugap_last_match_wins(ugap_tables: None) -> None:
+    _populate_ugap_sources()
+    with TableWriter(SILVER_UGAP_DEFAULT_TABLE_NAME, SilverUgapExportFacture) as writer:
+        writer.add_all(
+            [
+                silver_ugap_line(
+                    source="ugap/b.xlsx",
+                    source_idx="1",
+                    numero="900000001",
+                    article="7000001",
+                    designation_titulaire_marche="B",
+                    siren_titulaire_1="222222222",
+                ),
+                silver_ugap_line(
+                    source="ugap/a.xlsx",
+                    source_idx="2",
+                    numero="900000001",
+                    article="7000001",
+                    designation_titulaire_marche="A",
+                    siren_titulaire_1="111111111",
+                ),
+            ]
+        )
+
+    process_to_gold()
+
+    suivi = sorted(load_rows_from_table(UGAP_LIGNE_TABLE_NAME, GoldUgapLigne), key=lambda r: (r.source, r.source_idx))
+    assert [(row.status, row.source, row.id_cpro, row.line_id) for row in suivi] == [
+        ("matched", "ugap/a.xlsx", "cpro-1", "00010"),
+        ("matched", "ugap/b.xlsx", "cpro-1", "00010"),
+    ]
+    enrichment = load_rows_from_table(FOURNISSEUR_IN_FINE_TABLE_NAME, GoldFournisseurInFine)
+    assert len(enrichment) == 1
+    assert enrichment[0].fournisseur_in_fine_designation == "B"
+    assert enrichment[0].fournisseur_in_fine_siren == "222222222"
