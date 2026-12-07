@@ -2,7 +2,7 @@ import logging
 import re
 from collections.abc import Iterator, Sequence
 from itertools import batched
-from typing import NamedTuple, Optional
+from typing import Optional
 
 from sqlalchemy import text
 
@@ -52,11 +52,6 @@ FOURNISSEUR_IN_FINE_TABLE_NAME = "gesec_facture_ligne_fournisseur_in_fine"
 INDEXES: list[tuple[str, str]] = [("gesec_facture_ligne_id_cpro", "(id_cpro)")]
 
 RE_IDENTIFIANT_LIVRAISON = re.compile(r"^(\d+)-\d+$")
-
-
-class _UgapXmlFacture(NamedTuple):
-    id_cpro: str
-    delivery_id: Optional[str]
 
 
 def load_xml_id_cpros(table_name: str) -> set[str]:
@@ -150,13 +145,15 @@ def build_ugap_commande_mapping(
 
     La commande est lue dans le delivery_id XML (préfixe avant `-`).
     """
-    query = (
-        f"SELECT x.id_cpro, x.delivery_id FROM {silver_facture_xml_facture_table_name} x "
-        f"JOIN {silver_facture_table_name} c ON c.identifiant_chorus_pro = x.id_cpro "
-        f"WHERE c.fournisseur_identifiant LIKE '{UGAP_SIREN}%'"
+    rows = execute_sql(
+        text(
+            f"SELECT x.id_cpro, x.delivery_id FROM {silver_facture_xml_facture_table_name} x "
+            f"JOIN {silver_facture_table_name} c ON c.identifiant_chorus_pro = x.id_cpro "
+            f"WHERE starts_with(c.fournisseur_identifiant, :ugap_siren)"
+        ).bindparams(ugap_siren=UGAP_SIREN)
     )
     id_cpros_by_commande: dict[str, set[str]] = {}
-    for row in iter_rows_from_table(silver_facture_xml_facture_table_name, _UgapXmlFacture, query=query):
+    for row in rows:
         commande = extract_numero_commande_ugap(row.delivery_id)
         if commande is None:
             continue
@@ -164,12 +161,14 @@ def build_ugap_commande_mapping(
     return {commande: sorted(id_cpros) for commande, id_cpros in id_cpros_by_commande.items()}
 
 
-def load_gold_lines_for_ids(id_cpros: Sequence[str]) -> dict[str, list[GoldCproExportFactureLigne]]:
+def load_gold_lines_for_ids(
+    id_cpros: Sequence[str], gold_table_name: str = TABLE_NAME
+) -> dict[str, list[GoldCproExportFactureLigne]]:
     """Lignes gold des factures données, groupées par id_cpro (index id_cpro)."""
     if not id_cpros:
         return {}
     rows = execute_sql(
-        text(f"SELECT * FROM {TABLE_NAME} WHERE id_cpro = ANY(:ids)"),
+        text(f"SELECT * FROM {gold_table_name} WHERE id_cpro = ANY(:ids)"),
         {"ids": list(id_cpros)},
     )
     gold_lines_by_id_cpro: dict[str, list[GoldCproExportFactureLigne]] = {}
@@ -231,20 +230,22 @@ def iter_ugap_matches(
     silver_ugap_table_name: str = SILVER_UGAP_DEFAULT_TABLE_NAME,
     silver_facture_xml_facture_table_name: str = SILVER_FACTURE_XML_FACTURE_DEFAULT_TABLE_NAME,
     silver_facture_table_name: str = SILVER_FACTURE_DEFAULT_TABLE_NAME,
+    gold_table_name: str = TABLE_NAME,
     batch_size: int = DEFAULT_BATCH_SIZE,
 ) -> Iterator[tuple[GoldUgapLigne, Optional[GoldFournisseurInFine]]]:
     """Itère le rapprochement UGAP par fenêtres bornées, sans charger de table entière.
 
-    Les lignes UGAP sont lues triées par (source, source_idx) ; par fenêtre de
-    `batch_size` lignes, seules les lignes gold des commandes de la fenêtre sont
-    chargées.
+    Les lignes UGAP sont lues triées par (source, source_idx) en collation C, comme
+    le faisait le tri Python, pour que le dernier gagnant de l'enrichissement ne
+    dépende pas de la collation de la base ; par fenêtre de `batch_size` lignes,
+    seules les lignes gold des commandes de la fenêtre sont chargées.
 
     Yields des candidats : un même `(id_cpro, line_id)` peut apparaître plusieurs
     fois, et l'enrichissement peut être vide. Charge à l'appelant de dédupliquer
     (dernier gagnant) et de filtrer les enrichissements vides.
     """
     id_cpros_by_commande = build_ugap_commande_mapping(silver_facture_table_name, silver_facture_xml_facture_table_name)
-    query = f"SELECT * FROM {silver_ugap_table_name} ORDER BY source, source_idx"
+    query = f'SELECT * FROM {silver_ugap_table_name} ORDER BY source COLLATE "C", source_idx COLLATE "C"'
     ugap_lines = iter_rows_from_table(
         silver_ugap_table_name, SilverUgapExportFacture, batch_size=batch_size, query=query
     )
@@ -258,7 +259,7 @@ def iter_ugap_matches(
                 for id_cpro in id_cpros_by_commande.get(commande, [])
             }
         )
-        gold_lines_by_id_cpro = load_gold_lines_for_ids(id_cpros)
+        gold_lines_by_id_cpro = load_gold_lines_for_ids(id_cpros, gold_table_name)
         yield from match_ugap_window(window, id_cpros_by_commande, gold_lines_by_id_cpro)
 
 
@@ -297,12 +298,12 @@ def process_to_gold(
             suivi_writer.add(suivi)
             if enr is not None:
                 enrichment[(enr.id_cpro, enr.line_id)] = enr
-    logger.info(
-        f"Rapprochement UGAP: {suivi_writer.written} lignes de suivi, {len(enrichment)} lignes d'enrichissement"
-    )
 
     with TableWriter(FOURNISSEUR_IN_FINE_TABLE_NAME, GoldFournisseurInFine) as enrichment_writer:
         for enr in enrichment.values():
             if enr.fournisseur_in_fine_designation is not None or enr.fournisseur_in_fine_siren is not None:
                 enrichment_writer.add(enr)
-    logger.info(f"Saved {enrichment_writer.written} rows in {FOURNISSEUR_IN_FINE_TABLE_NAME}")
+    logger.info(
+        f"Rapprochement UGAP: {suivi_writer.written} lignes de suivi, "
+        f"{enrichment_writer.written} lignes d'enrichissement"
+    )

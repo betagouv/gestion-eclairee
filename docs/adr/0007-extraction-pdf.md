@@ -71,8 +71,8 @@ pas par un update a posteriori. La source des lignes PDF porte le nom du PDF
 (`extract_pdf:<nom_pdf>`), ce qui permet de les distinguer des lignes XML.
 
 L'ordre du launcher est significatif : silver PDF, puis `gold.facture`, puis
-`gold.facture_ligne` (qui branche l'extraction PDF avant `match_ugap`), puis
-`meta_budat`.
+`gold.facture_ligne` (qui branche l'extraction PDF avant le rapprochement UGAP
+`iter_ugap_matches`), puis `meta_budat`.
 
 ## Options écartées
 
