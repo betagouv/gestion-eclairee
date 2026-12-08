@@ -1,10 +1,11 @@
 """Ingestion nocturne des fichiers déposés par SFTP dans un bucket S3 dédié.
 
-Chaque fichier CSV/Excel du bucket est copié dans la base `data` sous forme de
-table `sftp_<chemin>_<extension>` (une table par onglet `...__<onglet>` pour les
-Excel). Le modèle `SftpIngestState` (base applicative) mémorise l'etag et la
-date de modification de chaque fichier traité : un fichier inchangé est ignoré,
-un fichier nouveau ou modifié voit sa table recréée.
+Chaque fichier CSV/Excel du bucket est copié dans la base `sftp` (alias Django
+"sftp", `SFTP_DATABASE_URL`) sous forme de table `sftp_<chemin>_<extension>`
+(une table par onglet `...__<onglet>` pour les Excel). Le modèle
+`SftpIngestState` (base applicative `default`) mémorise l'etag et la date de
+modification de chaque fichier traité : un fichier inchangé est ignoré, un
+fichier nouveau ou modifié voit sa table recréée.
 """
 
 import io
@@ -21,6 +22,7 @@ from sqlalchemy.engine import Engine
 
 import pandas as pd
 
+from gesec.data.db import get_sftp_database_url
 from gesec.data.pipeline.db import create_engine
 from gesec.data.sync.models import SftpIngestState
 
@@ -151,7 +153,7 @@ def ingest_sftp(prefix: str | None = None, dry_run: bool = False) -> dict[str, i
     prefix = prefix if prefix is not None else settings.SFTP_INGEST_PREFIX
     client = s3_client()
     bucket = settings.SFTP_S3_BUCKET_NAME
-    engine = create_engine()
+    engine = create_engine(get_sftp_database_url())
     state = load_state()
 
     stats = {"created": 0, "updated": 0, "skipped": 0, "errors": 0}

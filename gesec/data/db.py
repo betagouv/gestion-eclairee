@@ -1,8 +1,9 @@
-"""Accès à la base de données du pipeline (alias Django "data").
+"""Accès aux bases de données "data" (pipeline) et "sftp" (tables SFTP).
 
 Point d'entrée unique : tous les sous-modules de `gesec.data` (pipeline,
 extract_pdf, classify_gm, sync) passent par `get_data_database_url` pour l'URL
-et par `get_connection` pour une connexion psycopg.
+de la base du pipeline (`get_sftp_database_url` pour la base SFTP) et par
+`get_connection` pour une connexion psycopg.
 """
 
 from collections.abc import Generator
@@ -28,6 +29,11 @@ def database_url_from_settings_dict(database: dict[str, Any]) -> str:
 def get_data_database_url() -> str:
     """URL de la base de données du pipeline, lue dans settings.DATABASES["data"]."""
     return database_url_from_settings_dict(settings.DATABASES["data"])
+
+
+def get_sftp_database_url() -> str:
+    """URL de la base dédiée aux tables SFTP, lue dans settings.DATABASES["sftp"]."""
+    return database_url_from_settings_dict(settings.DATABASES["sftp"])
 
 
 def connect(database_url: str | None = None) -> psycopg.Connection:

@@ -2,7 +2,7 @@
 
 Mesures de sécurité de l'application (front web + API + serveur MCP).
 Les décisions structurantes sont documentées dans les ADR référencés ci-dessous :
-ADR 0008 (OAuth2/MCP), ADR 0009 (API meta_budat), ADR 0010 (deux bases de données).
+ADR 0008 (OAuth2/MCP), ADR 0009 (API meta_budat), ADR 0010 (trois bases de données).
 
 ## Authentification
 
@@ -39,8 +39,9 @@ ADR 0008 (OAuth2/MCP), ADR 0009 (API meta_budat), ADR 0010 (deux bases de donné
   `UNAUTHENTICATED_USER = None` → 401 sans jeton, 403 sans la permission),
   y compris `/api/healthcheck`.
 - Téléchargement de fichiers `/s3/<path>` : **superuser authentifié uniquement** (403 sinon).
-- Base `data` (pipeline) : jamais migrée par Django (`DataRouter.allow_migrate = False`) ;
-  la base applicative (`default`) héberge users, OAuth, sessions, compteurs de rate limit (ADR 0010).
+- Bases `data` (pipeline) et `sftp` (tables SFTP) : jamais migrées par Django
+  (`DataRouter.allow_migrate = False`) ; la base applicative (`default`) héberge
+  users, OAuth, sessions, compteurs de rate limit, `SftpIngestState` (ADR 0010).
 
 ## Rate limiting
 
@@ -81,7 +82,7 @@ Le MCP forwardant vers `/api/` est borné par transitivité. Le risque de DoS gl
 ## Secrets et données sensibles
 
 - Tous les secrets en variables d'environnement (`django-environ`, `ENV_FILE` hors dépôt) :
-  `DJANGO_SECRET`, `DATABASE_URL`/`DATA_DATABASE_URL`, `OIDC_RP_*`, `AWS_S3_*`,
+  `DJANGO_SECRET`, `DATABASE_URL`/`DATA_DATABASE_URL`/`SFTP_DATABASE_URL`, `OIDC_RP_*`, `AWS_S3_*`,
   `ALBERT_API_KEY`... Aucun secret commité (règle AGENTS.md,
   `.gitignore`) ; seules des valeurs factices dans `test.env`.
 - Clés API externes (Albert) passées au client LLM, **jamais loggées** ; les logs API

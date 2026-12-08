@@ -10,13 +10,14 @@ from sqlalchemy import text
 
 import pandas as pd
 
+from gesec.data.db import get_sftp_database_url
 from gesec.data.pipeline.db import create_engine
 from gesec.data.sync.models import SftpIngestState
 from gesec.data.sync.sftp_ingest import ingest_sftp, slugify, table_name_for
 
 MOTO_ENDPOINT = "https://s3.testing.beta.gouv.fr"
 
-pytestmark = pytest.mark.django_db(databases=["default", "data"])
+pytestmark = pytest.mark.django_db(databases=["default", "data", "sftp"])
 
 
 @pytest.fixture
@@ -34,7 +35,7 @@ def sftp_settings():
 @pytest.fixture
 def clean_db():
     SftpIngestState.objects.all().delete()
-    engine = create_engine()
+    engine = create_engine(get_sftp_database_url())
     with engine.begin() as conn:
         rows = conn.execute(text("SELECT tablename FROM pg_tables WHERE tablename LIKE 'sftp_%'"))
         for (name,) in rows:
@@ -61,7 +62,7 @@ def put_xlsx(s3_client, key: str, sheets: dict[str, pd.DataFrame]) -> None:
 
 
 def table_rows(table: str) -> list[tuple]:
-    engine = create_engine()
+    engine = create_engine(get_sftp_database_url())
     with engine.connect() as conn:
         rows = conn.execute(text(f'SELECT * FROM "{table}" ORDER BY 1')).fetchall()
     return [tuple(row) for row in rows]
@@ -128,7 +129,7 @@ def test_dry_run_writes_nothing(s3_client, sftp_settings, clean_db):
     stats = ingest_sftp(prefix="metabase-t5/", dry_run=True)
 
     assert stats["created"] == 1
-    with connections["data"].cursor() as cursor:
+    with connections["sftp"].cursor() as cursor:
         cursor.execute("SELECT to_regclass('sftp_data_csv')")
         exists = cursor.fetchone()[0]
     assert exists is None
@@ -151,7 +152,7 @@ def test_colliding_table_names_are_skipped(s3_client, sftp_settings, clean_db):
     stats = ingest_sftp(prefix="metabase-t7/")
 
     assert stats == {"created": 0, "updated": 0, "skipped": 0, "errors": 2}
-    with connections["data"].cursor() as cursor:
+    with connections["sftp"].cursor() as cursor:
         cursor.execute("SELECT to_regclass('sftp_rapport_csv')")
         assert cursor.fetchone()[0] is None
     assert SftpIngestState.objects.count() == 0

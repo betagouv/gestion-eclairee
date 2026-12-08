@@ -39,21 +39,22 @@ _TYPE_MAPPING: dict[Any, type[TypeEngine]] = {
 }
 
 
-_engine: Engine | None = None
+_engines: dict[str, Engine] = {}
 
 
-def create_engine() -> Engine:
-    """Moteur SQLAlchemy unique pour le process : son pool est réutilisé au lieu
-    d'accumuler une pool par appel (épuisement des connexions du serveur)."""
-    global _engine
-    if _engine is None:
-        db_url = get_data_database_url()
-        if db_url.startswith("postgres://"):
-            db_url = "postgresql+psycopg://" + db_url.removeprefix("postgres://")
-        elif db_url.startswith("postgresql://"):
-            db_url = "postgresql+psycopg://" + db_url.removeprefix("postgresql://")
-        _engine = sqlalchemy.create_engine(db_url, pool_pre_ping=True)
-    return _engine
+def create_engine(database_url: str | None = None) -> Engine:
+    """Moteur SQLAlchemy mis en cache par URL : le pool est réutilisé au lieu
+    d'accumuler une pool par appel (épuisement des connexions du serveur).
+    Sans argument, cible la base du pipeline (`data`) ; passer une URL explicite
+    (ex. `get_sftp_database_url()`) cible une autre base."""
+    db_url = database_url or get_data_database_url()
+    if db_url.startswith("postgres://"):
+        db_url = "postgresql+psycopg://" + db_url.removeprefix("postgres://")
+    elif db_url.startswith("postgresql://"):
+        db_url = "postgresql+psycopg://" + db_url.removeprefix("postgresql://")
+    if db_url not in _engines:
+        _engines[db_url] = sqlalchemy.create_engine(db_url, pool_pre_ping=True)
+    return _engines[db_url]
 
 
 def execute_sql(statement: Executable, parameters: Optional[_CoreAnyExecuteParams] = None) -> Sequence[Row[Any]]:

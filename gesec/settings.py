@@ -122,6 +122,10 @@ DATABASES = {
     # base applicative de l'API. Par défaut (dev/test sans DATA_DATABASE_URL),
     # retombe sur DATABASE_URL : les deux alias pointent alors vers la même base.
     "data": config.db("DATA_DATABASE_URL", default=config.str("DATABASE_URL")),
+    # Base dédiée aux tables ingérées depuis le bucket SFTP (ingest_sftp),
+    # distincte de la base du pipeline. Par défaut (dev/test sans
+    # SFTP_DATABASE_URL), retombe sur DATABASE_URL.
+    "sftp": config.db("SFTP_DATABASE_URL", default=config.str("DATABASE_URL")),
 }
 
 DATABASE_ROUTERS = ["gesec.routers.DataRouter"]
